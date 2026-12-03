@@ -1,7 +1,8 @@
-#include "allocator.h";
+#include "../include/allocator.h";
 
 #include <sys/mman.h>
 #include <limits>
+#include <cstdint>
 #include <new>
 
 AllocatorState allocator{};
@@ -138,15 +139,59 @@ bool allocator_free(void* ptr)
     auto* block = reinterpret_cast<BlockHeader*>(
         static_cast<std::byte*>(ptr) - sizeof(BlockHeader)
     );
+
+    // Check that pointer belongs to our heap
+    const auto start = reinterpret_cast<std::uintptr_t>(allocator.heap_start);
+    const auto end = start + allocator.heap_size;
+    const auto address = reinterpret_cast<std::uintptr_t>(block);
+
+    if (address < start || address + sizeof(BlockHeader) > end)
+        return false;
     
     if (block->is_free)
         return false;
 
-    block->is_free = true;
+    // Find correct possition(addr order)
+    BlockHeader* prev = nullptr;
+    BlockHeader* current = allocator.free_list;
 
-    // Insert Block at Beginning of the free list 
-    block->next = allocator.free_list;
-    allocator.free_list = block;
+    while
+    (current != nullptr && reinterpret_cast<std::uintptr_t>(current) < address)
+    {
+        prev = current;
+        current = current->next;
+    }
+
+    // Inserting Block
+    block->is_free = true;
+    block->next = current;
+
+    if (prev != nullptr)
+        prev->next = block;
+    else
+        allocator.free_list = block;
+    
+    // Calculate Physiscal end of block
+    auto block_end = [](BlockHeader* b)
+    {
+        return reinterpret_cast<std::byte*>(b)
+                + sizeof(BlockHeader) + b->size;
+    };
+
+    // Merge with next block if adjacent
+    if (current != nullptr && block_end(block) == reinterpret_cast<std::byte*>(current))
+    {
+        block->size += sizeof(BlockHeader) + current->size;
+        block->next = current->next;
+    }
+
+    // Merge with the previous block if adjacent.
+    if (prev != nullptr && block_end(prev) ==
+                reinterpret_cast<std::byte*>(block))
+    {
+        prev->size += sizeof(BlockHeader) + block->size;
+        prev->next = block->next;
+    }
     
     return true;
 };
