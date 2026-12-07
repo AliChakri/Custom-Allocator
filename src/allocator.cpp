@@ -28,11 +28,59 @@ static std::size_t align_size(std::size_t size)
     return size + padding;
 }
 
+// Determine which free list should contain a block
+static std::size_t get_size_class(std::size_t size)
+{
+    for (std::size_t i = 0; i < kSizeClasses.size(); i++)
+    {
+        if (size <= kSizeClasses[i])
+            return i;
+    }
+
+    // Large Block
+    return NUM_SIZE_CLASSES - 1;
+}
+
+// Removing Free Blocks
+static void remove_free_block(BlockHeader* block, std::size_t index)
+{
+    if (block->free_prev != nullptr)
+        block->free_prev->free_next = block->free_next;
+    else
+        allocator.free_lists[index] = block->free_prev;
+    
+    if (block->free_next != nullptr)
+        block->free_next->free_prev = block->free_prev;
+
+    block->free_prev = nullptr;
+    block->free_next = nullptr;
+}
+
+// Inserting block at first
+static void insert_free_block(BlockHeader* block)
+{
+    const std::size_t index = get_size_class(block->size);
+
+    block->free_prev = nullptr;
+    block->free_next = allocator.free_lists[index];
+
+    if (block->free_next != nullptr)
+        block->free_next->free_prev = block;
+
+    allocator.free_lists[index] = block;
+}
+
 // ----- Main Functions -----
 
 bool allocator_init(std::size_t capacity)
 {
-    if (capacity == 0)
+    constexpr std::size_t alignment = alignof(std::max_align_t);
+
+    if (allocator.heap_start != nullptr)
+        return false;
+    
+    
+    if (capacity < sizeof(BlockHeader) + alignment)
         return false;
     
     void* memory = mmap(
@@ -51,18 +99,34 @@ bool allocator_init(std::size_t capacity)
     allocator.heap_start = memory;
     allocator.heap_size = capacity;
 
-    allocator.free_list = static_cast<BlockHeader*>(memory);
+    for (auto& list: allocator.free_lists)
+        list = nullptr;
 
-    allocator.free_list->size = capacity - sizeof(BlockHeader);
-    allocator.free_list->next = nullptr;
-    allocator.free_list->is_free = true;
+    // calculating aligned payload capacity
+    std::size_t payload_size = capacity - sizeof(BlockHeader);
+
+    payload_size -= payload_size % alignment;
+
+    // Create initial free block
+    BlockHeader* init_block = ::new (memory) BlockHeader{
+        payload_size,
+        0,
+        nullptr,
+        nullptr,
+        true
+    };
+
+    // INset it into its appropriate size class
+    const std::size_t index = get_size_class(init_block->size);
+
+    allocator.free_lists[index] = init_block;
 
     return true;
 };
 
 void* allocator_alloc(std::size_t size)
 {
-    if (size == 0)
+    if (allocator.heap_start == nullptr || size == 0)
         return nullptr;
 
     const std::size_t aligned_size = align_size(size);
@@ -70,63 +134,83 @@ void* allocator_alloc(std::size_t size)
     if (aligned_size == 0)
         return nullptr;
 
-    // Pointer to the link ( prev node's next) that points to the current free block.
-    BlockHeader** current_link = &allocator.free_list;
+    const std::size_t start_index = get_size_class(aligned_size);
 
-    while (*current_link != nullptr)
+    // Search this class and all larger classes
+    for (size_t i =start_index; i < NUM_SIZE_CLASSES; i++)
     {
-        BlockHeader* current = *current_link;
+        BlockHeader* current = allocator.free_lists[i];
 
-        // First Fit: skip blocks that are too small.
-        if (current->size < aligned_size)
+        while (current != nullptr)
         {
-            current_link = &current->next;
-            continue;
+            if (current->size >= aligned_size)
+                break;
+
+            current = current->free_next;
         }
 
-        // Calculate remaining payload space.
+        if (current == nullptr)
+            continue;
+
+        // Remove selected block from its free list
+        remove_free_block(current, i);
+
         const std::size_t remaining = current->size - aligned_size;
 
         constexpr std::size_t alignment = alignof(std::max_align_t);
 
-        // Split only if the remainder can hold another header
-        // and at least one aligned payload unit.
+        // Split if enough space remains for a useful block.
         if (remaining >= sizeof(BlockHeader) + alignment)
         {
-            auto* payload =
-                reinterpret_cast<std::byte*>(current) + sizeof(BlockHeader);
+            auto* split_address = 
+                reinterpret_cast<std::byte*>(current)
+                + sizeof(BlockHeader) + aligned_size;
 
-            auto* split_address = payload + aligned_size;
+            const std::size_t new_size = 
+                remaining - sizeof(BlockHeader);
 
             BlockHeader* new_block = ::new (
-                static_cast<void*>(split_address)
-            ) BlockHeader{
-                remaining - sizeof(BlockHeader),
-                current->next,
+                static_cast<void*> (split_address)
+            ) BlockHeader {
+                new_size,
+                aligned_size,
+                nullptr,
+                nullptr,
                 true
             };
 
-            // Replace the original free-list entry with the remainder.
-            *current_link = new_block;
-
             current->size = aligned_size;
-        }
-        else
-        {
-            // Not enough room for another useful block.
-            // Allocate the entire block.
-            *current_link = current->next;
+
+           // Update the next physical block's previous size.
+            auto* next_address =
+                reinterpret_cast<std::byte*>(new_block)
+                + sizeof(BlockHeader) + new_block->size;
+
+            auto* heap_end =
+                reinterpret_cast<std::byte*>(allocator.heap_start)
+                + allocator.heap_size;
+
+            if (next_address < heap_end)
+            {
+                auto* next_block =
+                    reinterpret_cast<BlockHeader*>(next_address);
+
+                next_block->prev_size = new_block->size;
+            }
+
+            // Insert remainder into its appropriate size class.
+            insert_free_block(new_block);
+
         }
 
-        current->next = nullptr;
+        // Mark selected block as allocated.
         current->is_free = false;
 
-        // Return the address immediately after the header.
         return reinterpret_cast<std::byte*>(current)
                + sizeof(BlockHeader);
+
     }
 
-    // No suitable free block was found.
     return nullptr;
 };
 
