@@ -37,4 +37,3 @@ bool allocator_reset();
 bool allocator_destroy();
 
 extern AllocatorState allocator;
-extern size_t kSizeClasses;
